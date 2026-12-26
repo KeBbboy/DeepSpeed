@@ -648,35 +648,53 @@ class TestFP32Zero0SequenceParallelMesh2RankNonFiniteGradNorm(DistributedTest):
         hidden_dim = 8
         lr = 0.1
 
-        torch.manual_seed(77)
-        model = SimpleModel(hidden_dim)
-        opt = torch.optim.SGD(model.parameters(), lr=lr, momentum=0.9)
-        sched = torch.optim.lr_scheduler.StepLR(opt, step_size=1, gamma=0.5)
-        config = {
-            "train_micro_batch_size_per_gpu": 2,
-            "gradient_clipping": 0.1,
-            "zero_optimization": {
-                "stage": 0
-            },
-        }
-        engine, _, _, _ = deepspeed.initialize(model=model,
-                                               optimizer=opt,
-                                               lr_scheduler=sched,
-                                               config=config,
-                                               mesh_param=(1, 2))
-        try:
-            gen = torch.Generator().manual_seed(500 + rank)
-            x = torch.randn(2, hidden_dim, generator=gen).to(device)
-            y = torch.randint(0, hidden_dim, (2, ), generator=gen).to(device)
+        gen = torch.Generator().manual_seed(500 + rank)
+        x = torch.randn(2, hidden_dim, generator=gen).to(device)
+        y = torch.randint(0, hidden_dim, (2, ), generator=gen).to(device)
 
+        def init_engine():
+            torch.manual_seed(77)
+            model = SimpleModel(hidden_dim)
+            opt = torch.optim.SGD(model.parameters(), lr=lr, momentum=0.9)
+            sched = torch.optim.lr_scheduler.StepLR(opt, step_size=1, gamma=0.5)
+            config = {
+                "train_micro_batch_size_per_gpu": 2,
+                "gradient_clipping": 0.1,
+                "zero_optimization": {
+                    "stage": 0
+                },
+            }
+            eng, _, _, _ = deepspeed.initialize(model=model,
+                                                optimizer=opt,
+                                                lr_scheduler=sched,
+                                                config=config,
+                                                mesh_param=(1, 2))
+            return eng
+
+        # Independent 2-step clean oracle over the two finite updates.
+        ref_engine = init_engine()
+        try:
+            for _ in range(2):
+                ref_engine.backward(ref_engine(x, y))
+                ref_engine.step()
+            ref_params = [p.detach().clone() for p in ref_engine.module.parameters()]
+        finally:
+            ref_engine.destroy()
+
+        engine = init_engine()
+        try:
             engine.backward(engine(x, y))
             engine.step()
             step0_params = [p.detach().clone() for p in engine.module.parameters()]
+            step0_opt_state = _snapshot_optimizer_state(engine.optimizer)
+            assert any(step0_opt_state.values())
 
             engine.backward(engine(x, y))
             if rank == 1:
                 next(engine.module.parameters()).grad.view(-1)[0] = nonfinite_value
             engine.step()
+
+            step1_opt_state = _snapshot_optimizer_state(engine.optimizer)
 
             step1_state = {
                 "norm":
@@ -705,6 +723,16 @@ class TestFP32Zero0SequenceParallelMesh2RankNonFiniteGradNorm(DistributedTest):
             gathered_step2 = [None] * self.world_size
             dist.all_gather_object(gathered_step2, step2_state)
 
+            assert step1_opt_state.keys() == step0_opt_state.keys()
+            for key, saved_state in step0_opt_state.items():
+                current_state = step1_opt_state[key]
+                assert current_state.keys() == saved_state.keys()
+                for state_key, saved_val in saved_state.items():
+                    if torch.is_tensor(saved_val):
+                        assert torch.equal(current_state[state_key], saved_val)
+                    else:
+                        assert current_state[state_key] == saved_val
+
             for r_state in gathered_step1:
                 assert not math.isfinite(r_state["norm"])
                 assert r_state["applied"] is False
@@ -720,6 +748,8 @@ class TestFP32Zero0SequenceParallelMesh2RankNonFiniteGradNorm(DistributedTest):
             for p0, p1 in zip(gathered_step2[0]["params"], gathered_step2[1]["params"]):
                 assert torch.isfinite(p0).all()
                 assert torch.equal(p0, p1)
+            for current, expected in zip(engine.module.parameters(), ref_params):
+                torch.testing.assert_close(current.detach(), expected, rtol=1e-6, atol=1e-6)
         finally:
             engine.destroy()
 
